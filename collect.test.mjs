@@ -126,6 +126,8 @@ test("incident state opens at the threshold, joins, recovers, and resolves", () 
   assert.deepEqual(updateIncidentState(data, down("play"), 1000, 2), []);
   const opened = updateIncidentState(data, down("play"), 2000, 2);
   assert.equal(opened[0].type, "opened");
+  assert.equal(opened[0].downSince, 1000);
+  assert.equal(opened[0].streak, 2);
   assert.deepEqual(data.state.incident.services, ["play"]);
 
   updateIncidentState(data, down("dl"), 3000, 2);
@@ -349,6 +351,8 @@ test("main records core twice, deep once, and writes v2 data", async () => {
     fetchImpl,
   );
   assert.equal(data.v, 2);
+  assert.equal(data.state.runCount, 1);
+  assert.equal(data.state.lastRunGapMs, null);
   assert.equal(data.collector.services.length, SERVICES.length);
   const bucket = Object.values(data.b)[0];
   assert.equal(bucket.avail[0], 2);
@@ -366,6 +370,13 @@ test("workflow grants issue access and exposes test_alert", () => {
   assert.match(workflow, /contents: write/);
   assert.match(workflow, /issues: write/);
   assert.match(workflow, /test_alert:/);
+  assert.match(workflow, /cycles:/);
+  assert.match(workflow, /cron: "2-59\/5 \* \* \* \*"/);
+  assert.match(workflow, /actions\/checkout@v7/);
+  assert.match(workflow, /actions\/setup-node@v7/);
+  assert.match(workflow, /node-version: 24/);
+  assert.match(workflow, /timeout-minutes: 355/);
+  assert.match(workflow, /cycles=68/);
   assert.match(workflow, /NTFY_TOPIC: \$\{\{ secrets\.NTFY_TOPIC \}\}/);
   assert.match(workflow, /WEBHOOK_URL: \$\{\{ secrets\.WEBHOOK_URL \}\}/);
   assert.match(workflow, /refusing to overwrite collector history/);

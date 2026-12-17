@@ -231,6 +231,9 @@ export function emptyData() {
       incident: null,
       pendingAlerts: [],
       lastRunAt: null,
+      previousRunAt: null,
+      lastRunGapMs: null,
+      runCount: 0,
       lastControlOkAt: null,
     },
     collector: {
@@ -345,6 +348,9 @@ export function validateAndMigrateData(input) {
     incident: isPlainObject(priorState.incident) ? priorState.incident : null,
     pendingAlerts: Array.isArray(priorState.pendingAlerts) ? priorState.pendingAlerts : [],
     lastRunAt: priorState.lastRunAt ?? null,
+    previousRunAt: priorState.previousRunAt ?? null,
+    lastRunGapMs: priorState.lastRunGapMs ?? null,
+    runCount: isNonNegativeInteger(priorState.runCount) ? priorState.runCount : 0,
     lastControlOkAt: priorState.lastControlOkAt ?? null,
   };
   if (data.state.incident) {
@@ -454,6 +460,8 @@ export function updateIncidentState(data, runResults, now = Date.now(), alertAft
           type: createdIncident ? "opened" : "joined",
           service: service.id,
           at: now,
+          downSince: serviceState.downSince,
+          streak: serviceState.streak,
           services: [...state.incident.services],
           issueUrl: state.incident.issueUrl || null,
         };
@@ -690,7 +698,12 @@ function eventMessage(event) {
       lines.push(`Still unreachable: ${event.services.map((id) => SERVICE_NAMES[id]).join(", ")}.`);
     }
   } else {
-    lines.push(`${SERVICE_NAMES[event.service]} failed repeated collector checks.`);
+    lines.push(
+      `${SERVICE_NAMES[event.service]} failed ${event.streak || "repeated"} collector run${event.streak === 1 ? "" : "s"} in a row.`,
+    );
+    if (event.downSince) {
+      lines.push(`First failed run: ${new Date(event.downSince).toISOString()}`);
+    }
     if (event.services?.length) {
       lines.push(`Currently unreachable: ${event.services.map((id) => SERVICE_NAMES[id]).join(", ")}.`);
     }
@@ -877,7 +890,16 @@ async function ensureIncidentLabel(config, fetchImpl) {
 function incidentIssueBody(data, eventLog = []) {
   const incident = data.state.incident;
   const affected = incident.services.length
-    ? incident.services.map((id) => `- ${SERVICE_NAMES[id]}`).join("\n")
+    ? incident.services
+        .map((id) => {
+          const serviceState = data.state.services[id];
+          const since = serviceState?.downSince
+            ? `, first failed run ${new Date(serviceState.downSince).toISOString()}`
+            : "";
+          const streak = serviceState?.streak ? `, ${serviceState.streak} failed runs` : "";
+          return `- ${SERVICE_NAMES[id]}${since}${streak}`;
+        })
+        .join("\n")
     : "- No services are currently unreachable.";
   const events = eventLog.length
     ? `\n\n### Collector events\n${eventLog
@@ -1157,7 +1179,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, fetc
   const config = configFromEnv(env);
   const data = loadData(file, config);
   const startedAt = Date.now();
+  data.state.previousRunAt = data.state.lastRunAt;
+  data.state.lastRunGapMs = data.state.previousRunAt
+    ? Math.max(0, startedAt - data.state.previousRunAt)
+    : null;
   data.state.lastRunAt = startedAt;
+  data.state.runCount = (data.state.runCount || 0) + 1;
   data.collector.coreSamplesPerRun = config.samples;
   data.collector.deepSamplesPerRun = 1;
 

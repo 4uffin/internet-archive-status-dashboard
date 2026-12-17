@@ -15,7 +15,7 @@ Not affiliated with the Internet Archive.
 | `manifest.webmanifest`, `sw.js`, `icon-192.png`, `icon-512.png` | Optional. Make the dashboard installable as an app and give it an offline fallback. |
 | `collect.mjs` | The collector script. |
 | `collect.test.mjs`, `package.json` | Collector tests and the `npm test` / `npm run check` commands. No dependencies. |
-| `.github/workflows/collect.yml` | Runs the collector every 5 minutes. |
+| `.github/workflows/collect.yml` | Runs collector cycles every 5 minutes. Scheduled jobs loop for about 5 hours 40 minutes because GitHub can delay or drop scheduled runs. |
 | `README.md` | This file. |
 
 Everything can live in one repository. Layout:
@@ -45,9 +45,10 @@ You can also open `index.html` straight from disk. Desktop notifications and the
 1. Make the repo **public** and add `collect.mjs` and `.github/workflows/collect.yml` to the default branch. The test files are optional for deployment.
 2. Settings → Actions → General: allow workflows, and give the workflow token read and write permission. The workflow itself requests only `contents: write` (for the `data` branch) and `issues: write` (for incident issues).
 3. Optional alerts: add repository secrets `NTFY_TOPIC` and/or `WEBHOOK_URL`, plus optional variables `NTFY_URL` and `ALERT_AFTER`, as described under Alerts below.
-4. Actions → "collect" → Run workflow once. This creates a `data` branch holding `data.json`.
-5. In the dashboard's "Shared collector" box, paste `https://raw.githubusercontent.com/<you>/<repo>/data/data.json` and press Load (or Enter). The dashboard remembers it.
-6. Optional: press "Copy link" to get a dashboard link with that URL built in. Opening a link ending in `#collector=<url>` fills it in and saves it for you.
+4. Actions → "collect" → Run workflow once. This creates a `data` branch holding `data.json`. Manual runs default to one collector cycle; set `cycles` higher to keep collecting at five-minute intervals.
+5. If the dashboard is served from GitHub Pages, it connects to the same repository's collector by default. The "Shared collector" box shows whether the data is stale and how much of the last 24 hours, 7 days, and 21 days is actually covered. Use "Disconnect" to stop using a collector and remember that choice, or "Use default" to return to the repository collector.
+6. To use a different collector, paste its `https://raw.githubusercontent.com/<you>/<repo>/data/data.json` URL and press Load (or Enter). The dashboard remembers it.
+7. Optional: press "Copy link" to get a dashboard link with that URL built in. Opening a link ending in `#collector=<url>` asks before saving the linked collector in your browser.
 
 ## Using the dashboard
 
@@ -75,14 +76,14 @@ Hover anything for a short explanation. Highlights:
 The workflow opens a GitHub Issue (label `ia-incident`) when a service fails every sample in 2 runs in a row (about 10 minutes at the configured cadence), adds a comment as services join or recover, and closes it when everything responds again. Incident state is stored in `data.json`, so the dashboard can link to the open issue. If you close an incident issue manually, the collector treats that as an acknowledgement and does not reopen or replace it until the incident has fully resolved and a later incident begins.
 
 - **Email**: on the repo, Watch → Custom → Issues. The issue list doubles as an incident history.
-- **Phone or chat (optional)**: add a repository secret `NTFY_TOPIC` (an unguessable topic name, then subscribe in the ntfy app) and/or `WEBHOOK_URL` (a Discord or Slack incoming webhook; other HTTPS webhooks receive a JSON payload with `text`, `title`, `message`, `event`, `service`, `services`, `issueUrl`, and `at`). Optional repository variables: `NTFY_URL` for a self-hosted ntfy, `ALERT_AFTER` to change the 2-run threshold.
+- **Phone or chat (optional)**: add a repository secret `NTFY_TOPIC` (an unguessable topic name, then subscribe in the ntfy app) and/or `WEBHOOK_URL` (a Discord or Slack incoming webhook; other HTTPS webhooks receive a JSON payload with `text`, `title`, `message`, `event`, `service`, `services`, `issueUrl`, and `at`). Optional repository variables: `NTFY_URL` for a self-hosted ntfy, `ALERT_AFTER` to change the threshold. The threshold counts collector runs, not minutes; alert messages and incident issues include the first failed run so sparse schedules do not make an outage look shorter than the evidence supports.
 - **Test it**: Actions → "collect" → Run workflow → tick `test_alert`. It sends a test message to any configured ntfy topic or webhook and opens then closes a test issue.
 - Alerts are suppressed when the runner's own control probes fail, so a GitHub-side network blip doesn't page you. A run with failed controls does not advance or reset failure streaks.
 - If GitHub, ntfy, or the webhook is temporarily unavailable, probe data is still recorded. Incident synchronization and failed external deliveries are retried on later runs.
 
 ## Capture-activity signal
 
-The collector also records how many captures the Archive indexes at each UTC hour for a handful of heavily archived pages (BBC, Reddit, NYT, Wikipedia's main page, CNN, Washington Post), via the public CDX API. It fetches up to four missing days per run, newest first, so the 28-day history can backfill even when scheduled runs are sparse, and then adds one day per day. A day becomes eligible once its end is at least 48 hours old because the CDX index lags behind the crawl. If any site fails for a day, that partial day is not stored and backfill stops for the run.
+The collector also records how many captures the Archive indexes at each UTC hour for a handful of heavily archived pages (BBC, Reddit, NYT, Wikipedia's main page, CNN, Washington Post), via the public CDX API. It fetches up to four missing days per collector cycle, newest first, so the 28-day history can backfill quickly during a scheduled loop, and then adds one day per day. A day becomes eligible once its end is at least 48 hours old because the CDX index lags behind the crawl. If any site fails for a day, that partial day is not stored and backfill stops for that cycle.
 
 This is a rough proxy: it mostly reflects the Archive's own crawl and save activity, not user traffic. The dashboard tests it against measured latency on days it hasn't seen, and the tide only gives it weight (20%) if it agrees.
 
@@ -100,14 +101,14 @@ The collector runs in GitHub Actions. Its requests go to the Archive endpoints a
 
 - Collector data is kept for 21 days in 10-minute buckets (capture data for 28 days). Each run force-pushes one commit to the `data` branch, so the repo doesn't grow. The current format is version 2; version 1 data is migrated in place without discarding buckets.
 - If the previous `data` branch cannot be loaded, or `data.json` is malformed, the workflow fails instead of replacing the history with an empty file. Empty data is used only when the `data` branch is confirmed absent.
-- Scheduled runs are best-effort (often a few minutes late), and GitHub may pause schedules on inactive repos; re-enable them from the Actions tab if that happens.
+- Scheduled runs are best-effort. GitHub can delay or drop them under load, so the cron is offset from the top of the hour and each scheduled job loops through 68 collector cycles, publishing after each one. A later scheduled run queues behind the current job. This greatly reduces gaps, but it cannot guarantee coverage if GitHub creates no run for longer than the loop or pauses schedules on an inactive repository. The dashboard labels collector data stale after 20 minutes without a recorded sample and shows actual bucket coverage.
 - `raw.githubusercontent.com` caches for a few minutes, so the dashboard can be about 5 to 10 minutes behind the collector.
 - Probes run from GitHub's datacenters, so absolute latencies differ from yours. The dashboard only compares each endpoint with its own normal, so that's fine.
 - The collector profile needs roughly a week of data before it takes over from the traffic model, and the accuracy panel needs about 10 days.
 
 ## Collector development
 
-The collector has no dependencies. With Node.js 22 or newer:
+The collector has no dependencies. With Node.js 24 or newer:
 
 ```
 npm run check

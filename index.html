@@ -113,8 +113,8 @@ h2{scroll-margin-top:60px}
     <div class="row" style="margin-top:8px"><button class="btn alt" id="hexp" title="Download everything saved in this browser as a JSON file">Export history (JSON)</button><button class="btn alt" id="hclr" title="Delete the uptime history and hour-by-hour observations saved in this browser (asks first)">Clear local history</button></div></div>
   <div class="panel" style="margin-top:12px"><b>Recent incidents</b><ul class="up" id="inc" style="margin-top:8px"></ul></div>
   <div class="panel hist" style="margin-top:12px"><b>Shared collector</b> <span class="note" id="cst">· not connected</span><span id="cinc" style="margin-left:8px;font-size:12px"></span>
-    <p class="note" style="margin:4px 0 8px">Optional. A scheduled job (see the project README) probes around the clock; paste its data.json URL to get 24/7 history here and let real data drive Archive Tides.</p>
-    <div class="row"><input id="curl" placeholder="https://raw.githubusercontent.com/OWNER/REPO/data/data.json" aria-label="Collector data.json URL" title="The raw URL of the data.json your collector publishes"><button class="btn" id="csave" title="Load the collector data now (Enter works too)">Load</button><button class="btn alt" id="ccopy" title="Copy a link to this dashboard that pre-fills this collector URL">Copy link</button></div>
+    <p class="note" style="margin:4px 0 8px" id="cnote">A scheduled job (see the project README) probes around the clock. On GitHub Pages this dashboard connects to the same repository’s collector by default; paste another data.json URL to use a different collector.</p>
+    <div class="row"><input id="curl" placeholder="https://raw.githubusercontent.com/OWNER/REPO/data/data.json" aria-label="Collector data.json URL" title="The raw URL of the data.json your collector publishes"><button class="btn" id="csave" title="Load the collector data now (Enter works too)">Load</button><button class="btn alt" id="cdefault" title="Use this repository’s collector">Use default</button><button class="btn alt" id="coff" title="Disconnect the shared collector and remember that choice">Disconnect</button><button class="btn alt" id="ccopy" title="Copy a link to this dashboard that pre-fills this collector URL">Copy link</button></div>
     <div id="rhist" style="margin-top:10px"></div><ul class="up" id="rinc"></ul></div>
 
   <h2 id="glance">Archive at a glance</h2>
@@ -467,7 +467,15 @@ $("alert").onclick=async()=>{
 $("thr").value=thr;$("thr").onchange=()=>{thr=+$("thr").value;LS("ia_thr",thr)};altLabel();
 
 /* ---------- shared collector ---------- */
-let RPROF=null,CAP=null,CPROF=null,rUrl=LS("ia_col")||"";const RB=new Map();
+let RPROF=null,CAP=null,CPROF=null;const RB=new Map();
+function defaultCollectorUrl(){
+  if(location.protocol!=="https:"||!location.hostname.endsWith(".github.io"))return"";
+  const owner=location.hostname.slice(0,-".github.io".length);
+  const repo=location.pathname.split("/").filter(Boolean)[0]||(owner+".github.io");
+  return owner&&repo?"https://raw.githubusercontent.com/"+encodeURIComponent(owner)+"/"+encodeURIComponent(repo)+"/data/data.json":"";
+}
+const rDefault=defaultCollectorUrl();
+let rUrl=LS("ia_col")||(LS("ia_col_off")==="1"?"":rDefault);
 /* training: the same profile the tide uses, optionally restricted to buckets before `cut` (for honest out-of-sample tests) */
 function toPct(mean){ // 168 hour-of-week means -> smoothed percentile score (0-100) per "dow-hour" key
   if(mean.filter(x=>x!=null).length<48)return null;
@@ -644,25 +652,56 @@ function renderRemote(){
   const inc=incidentsOf(RB);
   $("rinc").innerHTML=inc.length?inc.slice(0,6).map(x=>`<li><b>${esc(x.id)}</b> unreachable<small>${new Date(x.b*6e5).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZone:TZ()})} · ~${(x.e-x.b+1)*10} min</small></li>`).join(""):"<li>No incidents in the collector data.</li>";
 }
+function ageText(mins){
+  if(!Number.isFinite(mins))return"unknown";
+  if(mins<60)return mins+" min";
+  if(mins<1440)return Math.round(mins/60)+" h";
+  return Math.round(mins/1440)+" d";
+}
+function collectorCoverage(days){
+  const now=Math.floor(Date.now()/6e5),expected=days*144;
+  let present=0;
+  for(let k=now-expected+1;k<=now;k++)if(RB.has(k))present++;
+  return{present,expected,pct:Math.round(present/expected*100)};
+}
+function setCollectorStatus(text,stale=false){
+  const el=$("cst");el.textContent=text;el.style.color=stale?"var(--bad)":"";el.style.fontWeight=stale?"700":"";
+}
 async function loadRemote(){
-  if(!rUrl)return;
-  $("cst").textContent="· loading…";
+  if(!rUrl){setCollectorStatus("· not connected"+(rDefault?" (default available)":""));return}
+  setCollectorStatus("· loading…");
   try{
     const r=await fetch(rUrl,{cache:"no-store"});if(!r.ok)throw 0;
     const d=await r.json();if(!d||typeof d.b!=="object"||!d.b)throw 0;
     RB.clear();
     Object.keys(d.b).forEach(k=>{if(!/^\d+$/.test(k)||!d.b[k]||typeof d.b[k]!=="object")return;const sv={};Object.entries(d.b[k]).forEach(([id,x])=>{if(Array.isArray(x)&&x.length>=4&&x.slice(0,4).every(Number.isFinite))sv[id]={n:x[0],f:x[1],m:x[2],w:x[3]}});RB.set(+k,{k:+k,s:sv})});
     RPROF=trainProfile(Infinity);CAP=d.cap&&d.cap.d?d.cap:null;
-    const mins=Math.max(0,Math.round((Date.now()-d.updated)/6e4));
+    const updatedMins=Number.isFinite(d.updated)?Math.max(0,Math.round((Date.now()-d.updated)/6e4)):NaN;
+    const sampleAt=Number.isFinite(d.lastSampleAt)?d.lastSampleAt:d.updated;
+    const sampleMins=Number.isFinite(sampleAt)?Math.max(0,Math.round((Date.now()-sampleAt)/6e4)):NaN;
+    const stale=!Number.isFinite(sampleMins)||sampleMins>20;
+    const cov1=collectorCoverage(1),cov7=collectorCoverage(7),cov21=collectorCoverage(21);
     const deep=[...RB.values()].some(b=>DEEP.some(x=>b.s[x.id]));
-    $("cst").textContent="· "+RB.size+" buckets, updated "+(mins<60?mins+" min":Math.round(mins/60)+" h")+" ago"+(d.v>=2?" · collector v2":"")+(deep?" · deeper checks on":"")+(CAP?" · capture "+Object.keys(CAP.d).length+"/28 days":"")+(RPROF?" · tide is using this data":" · still collecting; the tide needs about a week");
+    setCollectorStatus("· "+(rUrl===rDefault?"default collector":"custom collector")+" · "+(stale?"STALE · ":"")+"last sample "+ageText(sampleMins)+" ago · updated "+ageText(updatedMins)+" ago · coverage 24h "+cov1.pct+"% · 7d "+cov7.pct+"% · 21d "+cov21.pct+"% · "+RB.size+" buckets"+(d.v>=2?" · collector v2":"")+(deep?" · deeper checks on":"")+(CAP?" · capture "+Object.keys(CAP.d).length+"/28 days":"")+(RPROF?" · tide is using this data":" · still collecting; the tide needs about a week"),stale);
+    $("cst").title="Coverage is the share of 10-minute buckets present: 24h "+cov1.present+"/"+cov1.expected+", 7d "+cov7.present+"/"+cov7.expected+", 21d "+cov21.present+"/"+cov21.expected+". Collector data is stale when the last recorded sample is more than 20 minutes old.";
     const iu=d.state&&((d.state.incident&&d.state.incident.issueUrl)||d.state.issueUrl);$("cinc").innerHTML=iu&&/^https:\/\/github\.com\//.test(iu)?'<a href="'+esc(iu)+'" target="_blank" rel="noopener">⚠ open incident</a>':"";
     renderRemote();renderAcc();if(hist[SERVICES[0].id].length)renderSvc();renderTides();
-  }catch(e){$("cst").textContent="· couldn’t load that URL (it should be the raw data.json of a public repo)"}
+  }catch(e){setCollectorStatus("· couldn’t load that URL (it should be the raw data.json of a public repo)",true)}
 }
 {const m=(location.search+"&"+location.hash.slice(1)).match(/collector=([^&]+)/);
-  if(m){try{const u=decodeURIComponent(m[1]);if(/^https:\/\//.test(u)){rUrl=u;LS("ia_col",u)}}catch(e){}}}
-$("curl").value=rUrl;$("csave").onclick=()=>{rUrl=$("curl").value.trim();LS("ia_col",rUrl);loadRemote()};
+  if(m){try{const u=decodeURIComponent(m[1]);
+    if(/^https:\/\//.test(u)&&u!==rUrl&&confirm("Use the collector URL from this link?\n\n"+u+"\n\nIt will be saved in this browser and replace the current collector setting.")){
+      rUrl=u;LS("ia_col",u);LS("ia_col_off","");
+    }
+  }catch(e){}}}
+$("curl").value=rUrl;
+$("cdefault").disabled=!rDefault;
+$("cdefault").title=rDefault?"Use this repository’s collector: "+rDefault:"No default collector can be derived outside GitHub Pages";
+if(!rDefault)$("cnote").textContent="Optional. A scheduled job (see the project README) probes around the clock; paste its data.json URL to get 24/7 history here and let real data drive Archive Tides.";
+$("csave").onclick=()=>{const u=$("curl").value.trim();if(!u){$("coff").click();return}rUrl=u;LS("ia_col",u);LS("ia_col_off","");loadRemote()};
+$("curl").addEventListener("keydown",e=>{if(e.key==="Enter")$("csave").click()});
+$("cdefault").onclick=()=>{if(!rDefault)return;rUrl=rDefault;$("curl").value=rUrl;LS("ia_col","");LS("ia_col_off","");loadRemote()};
+$("coff").onclick=()=>{rUrl="";$("curl").value="";LS("ia_col","");LS("ia_col_off","1");RB.clear();CAP=null;RPROF=null;CPROF=null;$("cinc").innerHTML="";setCollectorStatus("· not connected"+(rDefault?" (default available)":""));renderRemote();renderAcc();if(hist[SERVICES[0].id].length)renderSvc();renderTides()};
 
 /* ---------- display preferences ---------- */
 const sv=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
@@ -684,7 +723,6 @@ function qsync(){
 {const q=_ls("ia_qurl");if(q)$("url").value=q}
 $("url").addEventListener("input",()=>{qsync();sv("ia_qurl",$("url").value)});
 $("url").addEventListener("keydown",e=>{if(e.key==="Enter"&&!$("chk").disabled)$("chk").click()});
-$("curl").addEventListener("keydown",e=>{if(e.key==="Enter")$("csave").click()});
 qsync();
 $("ccopy").onclick=async()=>{
   const b=$("ccopy");
