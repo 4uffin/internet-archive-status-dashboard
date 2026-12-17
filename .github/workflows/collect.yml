@@ -3,34 +3,70 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test alert and open then close a test issue"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: write
+  issues: write
 concurrency:
   group: ia-collector
   cancel-in-progress: false
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - name: Load previous data
+        shell: bash
         run: |
-          if git fetch --depth=1 origin data 2>/dev/null; then
-            git show FETCH_HEAD:data.json > data.json || echo '{}' > data.json
-          else
+          set +e
+          git ls-remote --exit-code --heads origin data >/dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            git fetch --depth=1 origin data
+            git show FETCH_HEAD:data.json > data.json
+          elif [ "$status" -eq 2 ]; then
+            echo "No data branch yet; starting with empty collector data."
             echo '{}' > data.json
+          else
+            echo "Could not determine whether the data branch exists; refusing to overwrite collector history." >&2
+            exit 1
           fi
-      - run: node collect.mjs data.json
+      - name: Collect status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          NTFY_URL: ${{ vars.NTFY_URL }}
+          ALERT_AFTER: ${{ vars.ALERT_AFTER }}
+          TEST_ALERT: ${{ inputs.test_alert }}
+          COLLECTOR_WROTE_MARKER: .collector-wrote-data
+        run: node collect.mjs data.json
       - name: Publish to data branch (single commit, no history growth)
+        if: ${{ always() && hashFiles('.collector-wrote-data') != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          mkdir /tmp/pub && cp data.json /tmp/pub/ && cd /tmp/pub
+          rm -rf /tmp/pub
+          mkdir /tmp/pub
+          cp data.json /tmp/pub/
+          cd /tmp/pub
           git init -q -b data
           git config user.name "ia-collector"
           git config user.email "ia-collector@users.noreply.github.com"
           git add data.json
           git commit -qm "update $(date -u +%FT%TZ)"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+          git push -qf "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
