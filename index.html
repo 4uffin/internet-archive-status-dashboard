@@ -483,7 +483,7 @@ function capProfile(cutMs){
   const days=Object.keys(CAP.d).filter(k=>ts(k)+864e5<=cutMs).sort();
   if(days.length<7)return null;
   const ns=(CAP.sites||[]).length,m=[];
-  for(let i=0;i<ns;i++){let t=0,c=0;days.forEach(k=>{const a=CAP.d[k][i];if(a){t+=a.reduce((x,y)=>x+y,0);c+=24}});m[i]=c&&t/c>=2?t/c:0}
+  for(let i=0;i<ns;i++){let t=0,c=0;days.forEach(k=>{const a=CAP.d[k][i];if(a){t+=a.reduce((x,y)=>x+y,0);c+=24}});m[i]=c&&t>=10?t/c:0}
   const slot=Array.from({length:168},()=>[]);
   days.forEach(k=>{
     const dow=new Date(ts(k)).getUTCDay();
@@ -626,7 +626,7 @@ function second(id,st){
 }
 const DEEP=[{id:"play",name:"Wayback playback"},{id:"dl",name:"Item download (storage)"},{id:"img",name:"Thumbnail service"},{id:"spn",name:"Save Page Now (reachable)"},{id:"s3",name:"Upload API (reachable)"}];
 function deepTable(){
-  if(![...RB.values()].some(b=>b.s[DEEP[0].id]))return"";
+  if(![...RB.values()].some(b=>DEEP.some(x=>b.s[x.id])))return"";
   return'<h3 style="font-size:12px;margin:18px 0 4px;color:var(--mut);text-transform:uppercase;letter-spacing:1px">Deeper checks (collector only)</h3><table><thead><tr><th></th><th title="The collector’s latest result">Now</th><th title="Each segment is 30 minutes of collector checks">Last 24 hours</th><th title="Share of checks that succeeded in the last 24 hours">24h</th><th title="Share of checks that succeeded in the last 7 days">7d</th><th title="Share of checks that succeeded in the last 21 days">21d</th></tr></thead><tbody>'+
     DEEP.map(x=>{const v=remoteView(x.id);return`<tr><td>${esc(x.name)}</td><td>${v?`<span class="pill ${v.st}" title="${esc(PT[v.st])}">${LBL[v.st]}</span>`:"—"}</td><td>${strip(x.id,RB)}</td><td>${upt(x.id,1,RB)}</td><td>${upt(x.id,7,RB)}</td><td>${upt(x.id,21,RB)}</td></tr>`}).join("")+"</tbody></table>"+
     '<p class="note">These go beyond “does the API answer”: the collector renders a real snapshot, pulls a file from a storage node, and checks that the thumbnail, Save Page Now and upload endpoints respond. The last two are reachability checks only; nothing is ever saved or uploaded.</p>';
@@ -649,13 +649,14 @@ async function loadRemote(){
   $("cst").textContent="· loading…";
   try{
     const r=await fetch(rUrl,{cache:"no-store"});if(!r.ok)throw 0;
-    const d=await r.json();if(!d.b)throw 0;
+    const d=await r.json();if(!d||typeof d.b!=="object"||!d.b)throw 0;
     RB.clear();
-    Object.keys(d.b).forEach(k=>{const sv={};Object.entries(d.b[k]).forEach(([id,x])=>sv[id]={n:x[0],f:x[1],m:x[2],w:x[3]});RB.set(+k,{k:+k,s:sv})});
-    RPROF=trainProfile(Infinity);CAP=d.cap||null;
+    Object.keys(d.b).forEach(k=>{if(!/^\d+$/.test(k)||!d.b[k]||typeof d.b[k]!=="object")return;const sv={};Object.entries(d.b[k]).forEach(([id,x])=>{if(Array.isArray(x)&&x.length>=4&&x.slice(0,4).every(Number.isFinite))sv[id]={n:x[0],f:x[1],m:x[2],w:x[3]}});RB.set(+k,{k:+k,s:sv})});
+    RPROF=trainProfile(Infinity);CAP=d.cap&&d.cap.d?d.cap:null;
     const mins=Math.max(0,Math.round((Date.now()-d.updated)/6e4));
-    $("cst").textContent="· "+RB.size+" buckets, updated "+(mins<60?mins+" min":Math.round(mins/60)+" h")+" ago"+(RPROF?" · tide is using this data":" · still collecting; the tide needs about a week");
-    const iu=d.state&&d.state.issueUrl;$("cinc").innerHTML=iu&&/^https:\/\/github\.com\//.test(iu)?'<a href="'+esc(iu)+'" target="_blank" rel="noopener">⚠ open incident</a>':"";
+    const deep=[...RB.values()].some(b=>DEEP.some(x=>b.s[x.id]));
+    $("cst").textContent="· "+RB.size+" buckets, updated "+(mins<60?mins+" min":Math.round(mins/60)+" h")+" ago"+(d.v>=2?" · collector v2":"")+(deep?" · deeper checks on":"")+(CAP?" · capture "+Object.keys(CAP.d).length+"/28 days":"")+(RPROF?" · tide is using this data":" · still collecting; the tide needs about a week");
+    const iu=d.state&&((d.state.incident&&d.state.incident.issueUrl)||d.state.issueUrl);$("cinc").innerHTML=iu&&/^https:\/\/github\.com\//.test(iu)?'<a href="'+esc(iu)+'" target="_blank" rel="noopener">⚠ open incident</a>':"";
     renderRemote();renderAcc();if(hist[SERVICES[0].id].length)renderSvc();renderTides();
   }catch(e){$("cst").textContent="· couldn’t load that URL (it should be the raw data.json of a public repo)"}
 }

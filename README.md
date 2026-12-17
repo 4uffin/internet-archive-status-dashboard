@@ -14,6 +14,7 @@ Not affiliated with the Internet Archive.
 | `index.html` | The dashboard: a single self-contained page. |
 | `manifest.webmanifest`, `sw.js`, `icon-192.png`, `icon-512.png` | Optional. Make the dashboard installable as an app and give it an offline fallback. |
 | `collect.mjs` | The collector script. |
+| `collect.test.mjs`, `package.json` | Collector tests and the `npm test` / `npm run check` commands. No dependencies. |
 | `.github/workflows/collect.yml` | Runs the collector every 5 minutes. |
 | `README.md` | This file. |
 
@@ -26,6 +27,8 @@ sw.js
 icon-192.png
 icon-512.png
 collect.mjs
+collect.test.mjs
+package.json
 .github/workflows/collect.yml
 README.md
 ```
@@ -39,11 +42,12 @@ You can also open `index.html` straight from disk. Desktop notifications and the
 
 ## Setting up the collector
 
-1. Make the repo **public** and add `collect.mjs` and `.github/workflows/collect.yml` to the default branch.
-2. Settings → Actions → General: allow workflows, and give the workflow token read and write permission.
-3. Actions → "collect" → Run workflow once. This creates a `data` branch holding `data.json`.
-4. In the dashboard's "Shared collector" box, paste `https://raw.githubusercontent.com/<you>/<repo>/data/data.json` and press Load (or Enter). The dashboard remembers it.
-5. Optional: press "Copy link" to get a dashboard link with that URL built in. Opening a link ending in `#collector=<url>` fills it in and saves it for you.
+1. Make the repo **public** and add `collect.mjs` and `.github/workflows/collect.yml` to the default branch. The test files are optional for deployment.
+2. Settings → Actions → General: allow workflows, and give the workflow token read and write permission. The workflow itself requests only `contents: write` (for the `data` branch) and `issues: write` (for incident issues).
+3. Optional alerts: add repository secrets `NTFY_TOPIC` and/or `WEBHOOK_URL`, plus optional variables `NTFY_URL` and `ALERT_AFTER`, as described under Alerts below.
+4. Actions → "collect" → Run workflow once. This creates a `data` branch holding `data.json`.
+5. In the dashboard's "Shared collector" box, paste `https://raw.githubusercontent.com/<you>/<repo>/data/data.json` and press Load (or Enter). The dashboard remembers it.
+6. Optional: press "Copy link" to get a dashboard link with that URL built in. Opening a link ending in `#collector=<url>` fills it in and saves it for you.
 
 ## Using the dashboard
 
@@ -63,21 +67,22 @@ Hover anything for a short explanation. Highlights:
 ## What the collector probes
 
 - **Core (also probed from your browser)**: Availability API, CDX index, Advanced Search, Metadata API, Open Library, and the archive.org and web.archive.org sites.
-- **Deeper checks (collector only, since browsers can't verify content across sites)**: Wayback playback (renders a real snapshot and checks its content), item download (reads the first chunk of a small file from a storage node), the thumbnail service, and reachability of the Save Page Now and S3 upload front doors. The collector never saves a page or uploads anything.
-- That's 12 requests per sample, 2 samples per run, a run every 5 minutes. Keep it polite and don't shorten the interval much.
+- **Deeper checks (collector only, since browsers can't verify content across sites)**: Wayback playback (renders a fixed snapshot of example.com and checks its content), item download (reads the first 1 KB of a small metadata file from a storage node), the thumbnail service (checks the image type and file signature), and reachability of the Save Page Now form and S3 upload front door. The collector never saves a page or uploads anything: Save Page Now is checked with a GET on the form itself, and S3 with a read-only GET on the front door.
+- The seven core services are probed in 2 samples per run. The five deeper checks run once per run, in the first sample whose control probes pass. That is 19 Archive requests per run, plus the control probes and any capture-history backfill below. Keep it polite and don't shorten the interval much.
 
 ## Alerts that work with the dashboard closed
 
-The workflow opens a GitHub Issue (label `ia-incident`) when a service fails 2 runs in a row (about 10 minutes), adds a comment as services join or recover, and closes it when everything responds again.
+The workflow opens a GitHub Issue (label `ia-incident`) when a service fails every sample in 2 runs in a row (about 10 minutes at the configured cadence), adds a comment as services join or recover, and closes it when everything responds again. Incident state is stored in `data.json`, so the dashboard can link to the open issue. If you close an incident issue manually, the collector treats that as an acknowledgement and does not reopen or replace it until the incident has fully resolved and a later incident begins.
 
 - **Email**: on the repo, Watch → Custom → Issues. The issue list doubles as an incident history.
-- **Phone or chat (optional)**: add a repository secret `NTFY_TOPIC` (an unguessable topic name, then subscribe in the ntfy app) and/or `WEBHOOK_URL` (a Discord or Slack incoming webhook). Optional repository variables: `NTFY_URL` for a self-hosted ntfy, `ALERT_AFTER` to change the 2-run threshold.
-- **Test it**: Actions → "collect" → Run workflow → tick `test_alert`. It sends a test push and opens then closes a test issue.
-- Alerts are suppressed when the runner's own control probes fail, so a GitHub-side network blip doesn't page you.
+- **Phone or chat (optional)**: add a repository secret `NTFY_TOPIC` (an unguessable topic name, then subscribe in the ntfy app) and/or `WEBHOOK_URL` (a Discord or Slack incoming webhook; other HTTPS webhooks receive a JSON payload with `text`, `title`, `message`, `event`, `service`, `services`, `issueUrl`, and `at`). Optional repository variables: `NTFY_URL` for a self-hosted ntfy, `ALERT_AFTER` to change the 2-run threshold.
+- **Test it**: Actions → "collect" → Run workflow → tick `test_alert`. It sends a test message to any configured ntfy topic or webhook and opens then closes a test issue.
+- Alerts are suppressed when the runner's own control probes fail, so a GitHub-side network blip doesn't page you. A run with failed controls does not advance or reset failure streaks.
+- If GitHub, ntfy, or the webhook is temporarily unavailable, probe data is still recorded. Incident synchronization and failed external deliveries are retried on later runs.
 
 ## Capture-activity signal
 
-The collector also records how many captures the Archive indexes at each UTC hour for a handful of heavily archived pages (BBC, Reddit, NYT, Wikipedia's main page, CNN, Washington Post), via the public CDX API. It fetches one missing day per run, newest first, so the 28-day history fills in over a few hours and then adds one day per day. Days newer than 2 days are skipped because the CDX index lags behind the crawl.
+The collector also records how many captures the Archive indexes at each UTC hour for a handful of heavily archived pages (BBC, Reddit, NYT, Wikipedia's main page, CNN, Washington Post), via the public CDX API. It fetches up to four missing days per run, newest first, so the 28-day history can backfill even when scheduled runs are sparse, and then adds one day per day. A day becomes eligible once its end is at least 48 hours old because the CDX index lags behind the crawl. If any site fails for a day, that partial day is not stored and backfill stops for the run.
 
 This is a rough proxy: it mostly reflects the Archive's own crawl and save activity, not user traffic. The dashboard tests it against measured latency on days it hasn't seen, and the tide only gives it weight (20%) if it agrees.
 
@@ -89,13 +94,27 @@ It starts from a typical global traffic rhythm (US evenings and European afterno
 
 The dashboard has no backend of its own. Its requests go to archive.org, web.archive.org, openlibrary.org, two connectivity-check hosts (gstatic.com and cloudflare.com), and the collector URL you provide, if any. History and settings stay in your browser's storage.
 
+The collector runs in GitHub Actions. Its requests go to the Archive endpoints above, the same two control hosts, the GitHub API for incident issues, and your ntfy server or webhook only if you configure them. Alert secrets stay in GitHub Actions secrets and are not written to `data.json` or the logs.
+
 ## Notes and limits
 
-- Collector data is kept for 21 days in 10-minute buckets (capture data for 28 days). Each run force-pushes one commit to the `data` branch, so the repo doesn't grow.
+- Collector data is kept for 21 days in 10-minute buckets (capture data for 28 days). Each run force-pushes one commit to the `data` branch, so the repo doesn't grow. The current format is version 2; version 1 data is migrated in place without discarding buckets.
+- If the previous `data` branch cannot be loaded, or `data.json` is malformed, the workflow fails instead of replacing the history with an empty file. Empty data is used only when the `data` branch is confirmed absent.
 - Scheduled runs are best-effort (often a few minutes late), and GitHub may pause schedules on inactive repos; re-enable them from the Actions tab if that happens.
 - `raw.githubusercontent.com` caches for a few minutes, so the dashboard can be about 5 to 10 minutes behind the collector.
 - Probes run from GitHub's datacenters, so absolute latencies differ from yours. The dashboard only compares each endpoint with its own normal, so that's fine.
 - The collector profile needs roughly a week of data before it takes over from the traffic model, and the accuracy panel needs about 10 days.
+
+## Collector development
+
+The collector has no dependencies. With Node.js 22 or newer:
+
+```
+npm run check
+npm test
+```
+
+The tests use mocked Archive, GitHub, ntfy, and webhook responses. They do not save pages, upload files, or send real alerts.
 
 ## Troubleshooting
 
