@@ -1,7 +1,9 @@
 name: collect
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # Offset from the top of the hour. GitHub can delay or drop scheduled
+    # runs under load, so each scheduled job also loops below.
+    - cron: "2-59/5 * * * *"
   workflow_dispatch:
     inputs:
       test_alert:
@@ -9,6 +11,11 @@ on:
         required: false
         type: boolean
         default: false
+      cycles:
+        description: "Collector cycles to run, five minutes apart"
+        required: false
+        type: number
+        default: 1
 permissions:
   contents: write
   issues: write
@@ -18,14 +25,17 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Scheduled jobs collect for about 5 hours 40 minutes. A later scheduled
+    # run queues behind the current one, which keeps coverage going even
+    # when GitHub creates scheduled runs only sporadically.
+    timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
       - name: Load previous data
         shell: bash
         run: |
@@ -43,30 +53,98 @@ jobs:
             echo "Could not determine whether the data branch exists; refusing to overwrite collector history." >&2
             exit 1
           fi
-      - name: Collect status
+      - name: Collect and publish cycles
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          INPUT_CYCLES: ${{ inputs.cycles }}
+          INPUT_TEST_ALERT: ${{ inputs.test_alert }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           NTFY_URL: ${{ vars.NTFY_URL }}
           ALERT_AFTER: ${{ vars.ALERT_AFTER }}
-          TEST_ALERT: ${{ inputs.test_alert }}
           COLLECTOR_WROTE_MARKER: .collector-wrote-data
-        run: node collect.mjs data.json
-      - name: Publish to data branch (single commit, no history growth)
-        if: ${{ always() && hashFiles('.collector-wrote-data') != '' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          rm -rf /tmp/pub
-          mkdir /tmp/pub
-          cp data.json /tmp/pub/
-          cd /tmp/pub
-          git init -q -b data
-          git config user.name "ia-collector"
-          git config user.email "ia-collector@users.noreply.github.com"
-          git add data.json
-          git commit -qm "update $(date -u +%FT%TZ)"
-          git push -qf "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+          set -u
+
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            cycles=68
+          else
+            cycles="${INPUT_CYCLES:-1}"
+          fi
+
+          case "$cycles" in
+            ''|*[!0-9]*)
+              echo "cycles must be an integer from 1 to 72" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$cycles" -lt 1 ] || [ "$cycles" -gt 72 ]; then
+            echo "cycles must be an integer from 1 to 72" >&2
+            exit 1
+          fi
+
+          publish_data() {
+            rm -rf /tmp/pub
+            mkdir /tmp/pub
+            cp data.json /tmp/pub/
+            (
+              cd /tmp/pub
+              git init -q -b data
+              git config user.name "ia-collector"
+              git config user.email "ia-collector@users.noreply.github.com"
+              git add data.json
+              git commit -qm "update $(date -u +%FT%TZ)"
+              git push -qf "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+            )
+          }
+
+          publish_failed=0
+          cycle=1
+          while [ "$cycle" -le "$cycles" ]; do
+            cycle_started=$(date +%s)
+            rm -f "$COLLECTOR_WROTE_MARKER"
+            echo "Collector cycle $cycle of $cycles"
+
+            if [ "$cycle" -eq 1 ]; then
+              TEST_ALERT="$INPUT_TEST_ALERT"
+            else
+              TEST_ALERT="false"
+            fi
+            export TEST_ALERT
+
+            if node collect.mjs data.json; then
+              collector_failed=0
+            else
+              collector_failed=1
+            fi
+
+            if [ -f "$COLLECTOR_WROTE_MARKER" ]; then
+              if publish_data; then
+                publish_failed=0
+                echo "Published collector data for cycle $cycle"
+              else
+                publish_failed=1
+                echo "Publishing collector data failed for cycle $cycle; will retry after the next cycle" >&2
+              fi
+            fi
+
+            if [ "$collector_failed" -ne 0 ]; then
+              echo "Collector cycle $cycle failed" >&2
+              exit 1
+            fi
+
+            if [ "$cycle" -lt "$cycles" ]; then
+              elapsed=$(( $(date +%s) - cycle_started ))
+              wait_seconds=$((300 - elapsed))
+              if [ "$wait_seconds" -gt 0 ]; then
+                echo "Waiting ${wait_seconds}s before the next collector cycle"
+                sleep "$wait_seconds"
+              fi
+            fi
+            cycle=$((cycle + 1))
+          done
+
+          exit "$publish_failed"
